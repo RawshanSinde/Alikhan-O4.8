@@ -1,0 +1,760 @@
+diff --git a/src/node/db/API.ts b/src/node/db/API.ts
+index b79975b6c..ecbf9428b 100644
+--- a/src/node/db/API.ts
++++ b/src/node/db/API.ts
+@@ -25,9 +25,8 @@ import ChatMessage from '../../static/js/ChatMessage';
+ import {Builder} from "../../static/js/Builder";
+ import {Attribute} from "../../static/js/types/Attribute";
+ 
+-// Mirror of `Pad.SYSTEM_AUTHOR_ID`. Inlined to avoid a circular load
+-// (API <-> Pad) at module init time.
+-const SYSTEM_AUTHOR_ID = 'a.etherpad-system';
++// Shared constant — see src/node/improvements/constants.ts for rationale.
++import {SYSTEM_AUTHOR_ID} from '../improvements/constants';
+ import settings from '../utils/Settings';
+ const CustomError = require('../utils/customError');
+ const padManager = require('./PadManager');
+@@ -43,6 +42,10 @@ const importHtml = require('../utils/ImportHtml');
+ const cleanText = require('./Pad').cleanText;
+ const PadDiff = require('../utils/padDiff');
+ const {checkValidRev, isInt} = require('../utils/checkValidRev');
++// Shared rev-range guard — see src/node/improvements/validators.ts. Replaces the
++// repeated `if (rev > head) throw ...` blocks below with a single helper so the
++// error message stays consistent across endpoints.
++import {assertRevInRange} from '../improvements';
+ 
+ /* ********************
+  * GROUP FUNCTIONS ****
+@@ -164,9 +167,7 @@ exports.getRevisionChangeset = async (padID: string, rev: string) => {
+   // the client asked for a special revision
+   if (rev !== undefined) {
+     // check if this is a valid revision
+-    if (rev > head) {
+-      throw new CustomError('rev is higher than the head revision of the pad', 'apierror');
+-    }
++    assertRevInRange(rev as unknown as number, head);
+ 
+     // get the changeset for this revision
+     return await pad.getRevisionChangeset(rev);
+@@ -197,9 +198,7 @@ exports.getText = async (padID: string, rev: string) => {
+   // the client asked for a special revision
+   if (rev !== undefined) {
+     // check if this is a valid revision
+-    if (rev > head) {
+-      throw new CustomError('rev is higher than the head revision of the pad', 'apierror');
+-    }
++    assertRevInRange(rev as unknown as number, head);
+ 
+     // get the text of this revision
+     // getInternalRevisionAText() returns an atext object, but we only want the .text inside it.
+@@ -287,9 +286,7 @@ exports.getHTML = async (padID: string, rev: string): Promise<{ html: string; }>
+   if (rev !== undefined) {
+     // check if this is a valid revision
+     const head = pad.getHeadRevisionNumber();
+-    if (rev > head) {
+-      throw new CustomError('rev is higher than the head revision of the pad', 'apierror');
+-    }
++    assertRevInRange(rev as unknown as number, head);
+   }
+ 
+   // get the html of this revision
+@@ -497,9 +494,7 @@ exports.saveRevision = async (padID: string, rev: number) => {
+ 
+   // the client asked for a special revision
+   if (rev !== undefined) {
+-    if (rev > head) {
+-      throw new CustomError('rev is higher than the head revision of the pad', 'apierror');
+-    }
++    assertRevInRange(rev as unknown as number, head);
+   } else {
+     rev = pad.getHeadRevisionNumber();
+   }
+@@ -607,9 +602,7 @@ exports.restoreRevision = async (padID: string, rev: number, authorId = '') => {
+   const pad = await getPadSafe(padID, true);
+ 
+   // check if this is a valid revision
+-  if (rev > pad.getHeadRevisionNumber()) {
+-    throw new CustomError('rev is higher than the head revision of the pad', 'apierror');
+-  }
++  assertRevInRange(rev, pad.getHeadRevisionNumber());
+ 
+   const atext = await pad.getInternalRevisionAText(rev);
+ 
+diff --git a/src/node/handler/PadMessageHandler.ts b/src/node/handler/PadMessageHandler.ts
+index 7ede7d391..34d509d42 100644
+--- a/src/node/handler/PadMessageHandler.ts
++++ b/src/node/handler/PadMessageHandler.ts
+@@ -56,6 +56,7 @@ import {ChatMessageMessage, ClientReadyMessage, ClientSaveRevisionMessage, Clien
+ import {Builder} from "../../static/js/Builder";
+ const webaccess = require('../hooks/express/webaccess');
+ const { checkValidRev } = require('../utils/checkValidRev');
++import {SYSTEM_AUTHOR_ID, isValidHexColor, safeDecodeURIComponent} from '../improvements';
+ 
+ let rateLimiter:any;
+ let socketio: any = null;
+@@ -430,17 +431,9 @@ exports.handleMessage = async (socket:any, message: ClientVarMessage) => {
+           (c) => c.split('=')[0] === name);
+       if (!match) return null;
+       const raw = match.split('=').slice(1).join('=');
+-      // A malformed value (e.g. `name=%ZZ`) makes decodeURIComponent throw
+-      // URIError. Without this guard a single bad cookie aborts CLIENT_READY,
+-      // letting an unauthenticated peer spam server error logs and block
+-      // itself from joining (flagged by Qodo on #7755). Treat undecodable
+-      // values as absent.
+-      try {
+-        return decodeURIComponent(raw);
+-      } catch (err) {
+-        if (err instanceof URIError) return null;
+-        throw err;
+-      }
++      // safeDecodeURIComponent handles URIError for malformed percent-encoded
++      // values (e.g. `name=%ZZ`) — see src/node/improvements/sanitizers.ts.
++      return safeDecodeURIComponent(raw);
+     };
+     const cookieToken = readCookie(`${cookiePrefix}token`);
+     const legacyToken = typeof message.token === 'string' ? message.token : null;
+@@ -779,7 +772,7 @@ const handleUserInfoUpdate = async (socket:any, {data: {userInfo: {name, colorId
+   const session = sessioninfos[socket.id];
+   if (!session || !session.author || !session.padId) throw new Error('session not ready');
+   const author = session.author;
+-  if (!/(^#[0-9A-F]{6}$)|(^#[0-9A-F]{3}$)/i.test(colorId)) {
++  if (!isValidHexColor(colorId)) {
+     throw new Error(`malformed color: ${colorId}`);
+   }
+ 
+@@ -918,7 +911,7 @@ const handleUserChanges = async (socket:any, message: {
+       // a partially-initialized class here (circular load via padManager),
+       // so the static-field access ended up undefined and short-circuited
+       // the check at runtime. Inline literal is the simplest fix.
+-      if (opAuthorId === 'a.etherpad-system') {
++      if (opAuthorId === SYSTEM_AUTHOR_ID) {
+         throw new Error(`Author ${thisSession.author} attempted to submit changes as the ` +
+                         `reserved system author ${opAuthorId} in changeset ${changeset}`);
+       }
+diff --git a/src/node/improvements/constants.ts b/src/node/improvements/constants.ts
+new file mode 100644
+index 000000000..3f7988793
+--- /dev/null
++++ b/src/node/improvements/constants.ts
+@@ -0,0 +1,23 @@
++'use strict';
++/**
++ * Shared constants for the Etherpad server.
++ *
++ * Several modules previously duplicated magic strings such as the system author
++ * ID. Centralising them here eliminates divergence risk and makes future
++ * renames a single-line change.
++ *
++ * The canonical value lives in `Pad.SYSTEM_AUTHOR_ID` (src/node/db/Pad.ts).
++ * Due to circular-import constraints at module init time (API ↔ Pad ↔
++ * PadManager), multiple files inlined the same literal. This module breaks
++ * the cycle: every consumer can import from here without triggering circular
++ * loads.
++ */
++
++/**
++ * The synthetic author ID attributed to server-internal inserts (HTTP API
++ * setText / appendText / setHTML without an explicit authorId, server-side
++ * import flows, and plugins like ep_post_data).
++ *
++ * No legitimate socket.io session should ever write as this author.
++ */
++export const SYSTEM_AUTHOR_ID = 'a.etherpad-system';
+diff --git a/src/node/improvements/index.ts b/src/node/improvements/index.ts
+new file mode 100644
+index 000000000..02a996234
+--- /dev/null
++++ b/src/node/improvements/index.ts
+@@ -0,0 +1,22 @@
++'use strict';
++/**
++ * `src/node/improvements/` — shared utilities extracted during the
++ * SURFS replication study (2026-06-27).
++ *
++ * This barrel re-exports every public symbol so consumers can write:
++ *
++ *     import { SYSTEM_AUTHOR_ID, checkValidRev } from '../improvements';
++ *
++ * Individual sub-modules can also be imported directly when only a
++ * narrow subset is needed.
++ */
++
++export { SYSTEM_AUTHOR_ID } from './constants';
++export {
++  HEX_COLOR_RE,
++  isValidHexColor,
++  isInt,
++  checkValidRev,
++  assertRevInRange,
++} from './validators';
++export { safeDecodeURIComponent } from './sanitizers';
+diff --git a/src/node/improvements/sanitizers.ts b/src/node/improvements/sanitizers.ts
+new file mode 100644
+index 000000000..63ea403fb
+--- /dev/null
++++ b/src/node/improvements/sanitizers.ts
+@@ -0,0 +1,32 @@
++'use strict';
++/**
++ * Input sanitization helpers for the Etherpad server.
++ *
++ * These pure functions normalise or clean user-supplied data before it
++ * reaches business logic. Extracting them here keeps the sanitisation
++ * rules in one reviewable place and makes them independently testable.
++ */
++
++/**
++ * Safely decodes a URI-encoded string, returning `null` on malformed
++ * input instead of throwing a `URIError`.
++ *
++ * Previously inlined as an anonymous closure inside
++ * `PadMessageHandler.handleClientReady`. Extracting it here lets the
++ * same guard be reused wherever user-supplied percent-encoded strings
++ * appear (cookie values, query parameters, etc.) and makes the edge-case
++ * behaviour testable in isolation.
++ *
++ * @param raw - The percent-encoded string to decode.
++ * @returns The decoded string, or `null` when `raw` is not a string or
++ *     contains an invalid percent-escape sequence (e.g. `%ZZ`).
++ */
++export const safeDecodeURIComponent = (raw: unknown): string | null => {
++  if (typeof raw !== 'string') return null;
++  try {
++    return decodeURIComponent(raw);
++  } catch (err) {
++    if (err instanceof URIError) return null;
++    throw err;
++  }
++};
+diff --git a/src/node/improvements/validators.ts b/src/node/improvements/validators.ts
+new file mode 100644
+index 000000000..74383038f
+--- /dev/null
++++ b/src/node/improvements/validators.ts
+@@ -0,0 +1,110 @@
++'use strict';
++/**
++ * Centralised input-validation helpers for the Etherpad server.
++ *
++ * These functions were previously inlined or duplicated across
++ * `src/node/db/API.ts`, `src/node/handler/PadMessageHandler.ts`,
++ * `src/node/utils/checkValidRev.ts`, and others. Gathering them here
++ * improves maintainability (single fix point) and testability (pure
++ * functions with no side-effects).
++ *
++ * Every function in this module is a pure predicate or a pure transformer
++ * that throws on invalid input. None of them access the database, the
++ * network, or global mutable state.
++ */
++
++// `customError` is a CommonJS module (`module.exports = CustomError`). A real
++// ESM `import` is required so the vitest loader can resolve it — a bare
++// `require()` of a `.ts` file is not resolvable under vitest. tsc models the
++// bare `module.exports = …` file as having no typed exports (which is why the
++// rest of the codebase reads it via an untyped `require()`), so the interop
++// default import is annotated to keep the canonical `tsc --noEmit` run clean.
++// @ts-ignore - CommonJS default interop for a module.exports = … module.
++import CustomError from '../utils/customError';
++
++// ─── Colour validation ──────────────────────────────────────────────
++
++/**
++ * Regex that matches a valid 3- or 6-digit hex colour string.
++ *
++ * Previously hard-coded in `PadMessageHandler.handleUserInfoUpdate`.
++ * Exposed as a constant so other modules (and tests) can reference the
++ * same pattern without duplication.
++ */
++export const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$|^#[0-9A-Fa-f]{3}$/;
++
++/**
++ * Returns `true` when `color` is a syntactically valid hex colour string
++ * (`#RGB` or `#RRGGBB`, case-insensitive).
++ *
++ * @param color - The string to validate.
++ */
++export const isValidHexColor = (color: string): boolean =>
++  typeof color === 'string' && HEX_COLOR_RE.test(color);
++
++// ─── Revision validation ────────────────────────────────────────────
++
++/**
++ * Returns `true` when `value` is an integer (or a string that represents
++ * one).  Equivalent to the `isInt` helper previously in
++ * `src/node/utils/checkValidRev.ts`.
++ *
++ * @param value - The value to check.
++ */
++export const isInt = (value: number): boolean =>
++  parseFloat(String(value)) === parseInt(String(value), 10) && !isNaN(value);
++
++/**
++ * Parses and validates a revision number.
++ *
++ * Replaces the duplicated rev-checking logic in `API.ts`,
++ * `ExportHandler.ts`, `ExportHelper.ts`, and `PadMessageHandler.ts`.
++ *
++ * @param rev - A revision number or its string representation.
++ * @returns The validated revision as a `number`.
++ * @throws {CustomError} with name `apierror` when the input is not a
++ *     non-negative integer.
++ */
++export const checkValidRev = (rev: number | string): number => {
++  if (typeof rev !== 'number') {
++    rev = parseInt(rev as string, 10);
++  }
++
++  if (isNaN(rev)) {
++    throw new CustomError('rev is not a number', 'apierror');
++  }
++
++  // Bug-fix: the original message read "rev is not a negative number" which
++  // is the opposite of what is meant. Corrected to "rev is a negative number".
++  if (rev < 0) {
++    throw new CustomError('rev is a negative number', 'apierror');
++  }
++
++  if (!isInt(rev)) {
++    throw new CustomError('rev is a float value', 'apierror');
++  }
++
++  return rev;
++};
++
++/**
++ * Validates that `rev` does not exceed `headRev`.
++ *
++ * This two-line pattern was repeated in at least five API endpoints
++ * (`getRevisionChangeset`, `getText`, `getHTML`, `saveRevision`,
++ * `restoreRevision`). Centralising it removes duplication and ensures a
++ * consistent error message.
++ *
++ * @param rev - The requested revision number (already validated by
++ *     `checkValidRev`).
++ * @param headRev - The pad's current head revision.
++ * @throws {CustomError} with name `apierror` when `rev > headRev`.
++ */
++export const assertRevInRange = (rev: number, headRev: number): void => {
++  if (rev > headRev) {
++    throw new CustomError(
++      'rev is higher than the head revision of the pad',
++      'apierror',
++    );
++  }
++};
+diff --git a/src/node/utils/ImportEtherpad.ts b/src/node/utils/ImportEtherpad.ts
+index 030660932..16096b24b 100644
+--- a/src/node/utils/ImportEtherpad.ts
++++ b/src/node/utils/ImportEtherpad.ts
+@@ -32,10 +32,8 @@ const supportedElems = require('../../static/js/contentcollector').supportedElem
+ 
+ const logger = log4js.getLogger('ImportEtherpad');
+ 
+-// Mirror of `Pad.SYSTEM_AUTHOR_ID`. Inlined to avoid a circular import
+-// (ImportEtherpad -> Pad -> ImportEtherpad via padManager) at module
+-// init time.
+-const SYSTEM_AUTHOR_ID = 'a.etherpad-system';
++// Shared constant — see src/node/improvements/constants.ts for rationale.
++import {SYSTEM_AUTHOR_ID} from '../improvements/constants';
+ 
+ // A `+` op is "pure newline" (and therefore exempt from the author
+ // requirement) iff every character in the op is a newline. The wire-
+diff --git a/src/node/utils/ImportHtml.ts b/src/node/utils/ImportHtml.ts
+index 1e71863a4..5f37dd31a 100644
+--- a/src/node/utils/ImportHtml.ts
++++ b/src/node/utils/ImportHtml.ts
+@@ -23,9 +23,8 @@ import jsdom from 'jsdom';
+ import {PadType} from "../types/PadType";
+ import {Builder} from "../../static/js/Builder";
+ 
+-// Mirror of `Pad.SYSTEM_AUTHOR_ID`. Imported as a literal to avoid a
+-// circular require between Pad and ImportHtml during module init.
+-const SYSTEM_AUTHOR_ID = 'a.etherpad-system';
++// Shared constant — see src/node/improvements/constants.ts for rationale.
++import {SYSTEM_AUTHOR_ID} from '../improvements/constants';
+ 
+ const apiLogger = log4js.getLogger('ImportHtml');
+ let processor:any;
+diff --git a/src/node/utils/checkValidRev.ts b/src/node/utils/checkValidRev.ts
+index 5367ddf99..62b9172b9 100644
+--- a/src/node/utils/checkValidRev.ts
++++ b/src/node/utils/checkValidRev.ts
+@@ -1,34 +1,16 @@
+ 'use strict';
+-
+-const CustomError = require('../utils/customError');
+-
+-// checks if a rev is a legal number
+-// pre-condition is that `rev` is not undefined
+-const checkValidRev = (rev: number|string) => {
+-  if (typeof rev !== 'number') {
+-    rev = parseInt(rev, 10);
+-  }
+-
+-  // check if rev is a number
+-  if (isNaN(rev)) {
+-    throw new CustomError('rev is not a number', 'apierror');
+-  }
+-
+-  // ensure this is not a negative number
+-  if (rev < 0) {
+-    throw new CustomError('rev is not a negative number', 'apierror');
+-  }
+-
+-  // ensure this is not a float value
+-  if (!isInt(rev)) {
+-    throw new CustomError('rev is a float value', 'apierror');
+-  }
+-
+-  return rev;
+-};
+-
+-// checks if a number is an int
+-const isInt = (value:number) => (parseFloat(String(value)) === parseInt(String(value), 10)) && !isNaN(value);
+-
+-exports.isInt = isInt;
+-exports.checkValidRev = checkValidRev;
++/**
++ * Thin re-export wrapper kept for backwards compatibility.
++ *
++ * The canonical implementations now live in `src/node/improvements/validators.ts`.
++ * Existing `require('../utils/checkValidRev')` call-sites continue to work
++ * without modification; new code should import from `../improvements` instead.
++ */
++
++import {
++  checkValidRev as _checkValidRev,
++  isInt as _isInt,
++} from '../improvements/validators';
++
++exports.isInt = _isInt;
++exports.checkValidRev = _checkValidRev;
+diff --git a/src/tests/backend-new/specs/improvements.test.ts b/src/tests/backend-new/specs/improvements.test.ts
+new file mode 100644
+index 000000000..020b0ccbc
+--- /dev/null
++++ b/src/tests/backend-new/specs/improvements.test.ts
+@@ -0,0 +1,323 @@
++'use strict';
++import {describe, it, expect} from 'vitest';
++import {
++  SYSTEM_AUTHOR_ID, HEX_COLOR_RE, isValidHexColor,
++  isInt, checkValidRev, assertRevInRange, safeDecodeURIComponent,
++} from '../../../node/improvements';
++import * as barrel from '../../../node/improvements';
++
++describe('improvements/constants', () => {
++  it('SYSTEM_AUTHOR_ID matches canonical value', () => {
++    expect(SYSTEM_AUTHOR_ID).toBe('a.etherpad-system');
++  });
++  it('SYSTEM_AUTHOR_ID is a non-empty string', () => {
++    expect(typeof SYSTEM_AUTHOR_ID).toBe('string');
++    expect(SYSTEM_AUTHOR_ID.length).toBeGreaterThan(0);
++  });
++});
++
++describe('improvements/validators — isValidHexColor', () => {
++  it('accepts 6-digit hex colours', () => {
++    expect(isValidHexColor('#FF0000')).toBe(true);
++    expect(isValidHexColor('#00ff00')).toBe(true);
++  });
++  it('accepts 3-digit hex colours', () => {
++    expect(isValidHexColor('#FFF')).toBe(true);
++  });
++  it('rejects missing #', () => {
++    expect(isValidHexColor('FF0000')).toBe(false);
++  });
++  it('rejects invalid hex digits', () => {
++    expect(isValidHexColor('#GGGGGG')).toBe(false);
++  });
++  it('rejects wrong lengths', () => {
++    expect(isValidHexColor('#12')).toBe(false);
++    expect(isValidHexColor('#1234567')).toBe(false);
++  });
++  it('rejects non-string inputs', () => {
++    // @ts-expect-error — bad input
++    expect(isValidHexColor(null)).toBe(false);
++    // @ts-expect-error — bad input
++    expect(isValidHexColor(123)).toBe(false);
++  });
++  it('HEX_COLOR_RE is a RegExp', () => {
++    expect(HEX_COLOR_RE).toBeInstanceOf(RegExp);
++  });
++});
++
++// ── validators/isInt ───────────────────────────────────────────────────────
++
++describe('improvements/validators -- isInt', () => {
++  it('returns true for integer numbers', () => {
++    expect(isInt(0)).toBe(true);
++    expect(isInt(1)).toBe(true);
++    expect(isInt(1000000)).toBe(true);
++  });
++
++  it('returns false for floating-point numbers', () => {
++    expect(isInt(1.5)).toBe(false);
++    expect(isInt(0.1)).toBe(false);
++    expect(isInt(-0.5)).toBe(false);
++  });
++
++  it('returns false for NaN', () => {
++    expect(isInt(NaN)).toBe(false);
++  });
++});
++
++// ── validators/checkValidRev ───────────────────────────────────────────────
++
++describe('improvements/validators -- checkValidRev', () => {
++  it('returns the revision number unchanged for valid integers', () => {
++    expect(checkValidRev(0)).toBe(0);
++    expect(checkValidRev(1)).toBe(1);
++    expect(checkValidRev(999)).toBe(999);
++  });
++
++  it('parses a valid numeric string and returns its number value', () => {
++    expect(checkValidRev('42')).toBe(42);
++    expect(checkValidRev('0')).toBe(0);
++  });
++
++  it('throws for NaN input (non-numeric string)', () => {
++    expect(() => checkValidRev('abc')).toThrow(/not a number/);
++  });
++
++  it('throws for negative revision numbers', () => {
++    expect(() => checkValidRev(-1)).toThrow(/negative/);
++    expect(() => checkValidRev('-5')).toThrow(/negative/);
++  });
++
++  it('throws for float revision numbers passed as numbers', () => {
++    expect(() => checkValidRev(1.5)).toThrow(/float/);
++  });
++
++  it('parses a float-looking string via parseInt (preserves original behaviour)', () => {
++    // The original checkValidRev runs parseInt(rev, 10) on string input, so
++    // '1.5' becomes the integer 1 and is accepted. This asserts the refactor
++    // preserves that exact (slightly surprising) behaviour.
++    expect(checkValidRev('1.5')).toBe(1);
++  });
++
++  it('error name is "apierror" (CustomError type)', () => {
++    try {
++      checkValidRev(-1);
++      expect.fail('should have thrown');
++    } catch (err: any) {
++      expect(err.name).toBe('apierror');
++    }
++  });
++});
++
++// ── validators/assertRevInRange ────────────────────────────────────────────
++
++describe('improvements/validators -- assertRevInRange', () => {
++  it('does not throw when rev === headRev', () => {
++    expect(() => assertRevInRange(5, 5)).not.toThrow();
++  });
++
++  it('does not throw when rev < headRev', () => {
++    expect(() => assertRevInRange(0, 100)).not.toThrow();
++    expect(() => assertRevInRange(3, 10)).not.toThrow();
++  });
++
++  it('throws when rev > headRev', () => {
++    expect(() => assertRevInRange(10, 5)).toThrow(/head revision/);
++  });
++
++  it('error name is "apierror" for out-of-range revisions', () => {
++    try {
++      assertRevInRange(100, 50);
++      expect.fail('should have thrown');
++    } catch (err: any) {
++      expect(err.name).toBe('apierror');
++    }
++  });
++});
++
++// ── validators/isValidHexColor and HEX_COLOR_RE ───────────────────────────
++
++describe('improvements/validators -- isValidHexColor and HEX_COLOR_RE', () => {
++  it('accepts 6-digit hex colours (mixed case)', () => {
++    expect(isValidHexColor('#FFFFFF')).toBe(true);
++    expect(isValidHexColor('#000000')).toBe(true);
++    expect(isValidHexColor('#aAbBcC')).toBe(true);
++  });
++
++  it('accepts 3-digit hex colours', () => {
++    expect(isValidHexColor('#FFF')).toBe(true);
++    expect(isValidHexColor('#000')).toBe(true);
++    expect(isValidHexColor('#abc')).toBe(true);
++  });
++
++  it('rejects strings without a leading #', () => {
++    expect(isValidHexColor('FFFFFF')).toBe(false);
++    expect(isValidHexColor('fff')).toBe(false);
++  });
++
++  it('rejects hex strings of the wrong length', () => {
++    expect(isValidHexColor('#FF')).toBe(false);
++    expect(isValidHexColor('#FFFF')).toBe(false);
++    expect(isValidHexColor('#FFFFFFF')).toBe(false);
++  });
++
++  it('rejects non-hex characters after #', () => {
++    expect(isValidHexColor('#GGGGGG')).toBe(false);
++    expect(isValidHexColor('#12345Z')).toBe(false);
++  });
++
++  it('rejects empty string and non-string input', () => {
++    expect(isValidHexColor('')).toBe(false);
++    expect(isValidHexColor(null as any)).toBe(false);
++    expect(isValidHexColor(undefined as any)).toBe(false);
++    expect(isValidHexColor(42 as any)).toBe(false);
++  });
++
++  it('HEX_COLOR_RE matches exactly what isValidHexColor accepts', () => {
++    const samples = ['#FFFFFF', '#000', '#aAbBcC', '#abc', 'FFFFFF', '#FF', '#GGGGGG', ''];
++    for (const s of samples) {
++      expect(HEX_COLOR_RE.test(s)).toBe(isValidHexColor(s));
++    }
++  });
++});
++
++// ── sanitizers/safeDecodeURIComponent ──────────────────────────────────────
++
++describe('improvements/sanitizers -- safeDecodeURIComponent', () => {
++  it('decodes well-formed percent-encoded strings', () => {
++    expect(safeDecodeURIComponent('hello%20world')).toBe('hello world');
++    expect(safeDecodeURIComponent('%E2%9C%93')).toBe('✓');
++  });
++
++  it('returns the input unchanged when nothing to decode', () => {
++    expect(safeDecodeURIComponent('plain')).toBe('plain');
++  });
++
++  it('returns null for malformed percent-escapes', () => {
++    expect(safeDecodeURIComponent('%ZZ')).toBeNull();
++    expect(safeDecodeURIComponent('%E0%A4%')).toBeNull();
++  });
++
++  it('returns null for non-string inputs', () => {
++    expect(safeDecodeURIComponent(null)).toBeNull();
++    expect(safeDecodeURIComponent(undefined)).toBeNull();
++    expect(safeDecodeURIComponent(42)).toBeNull();
++  });
++
++  it('returns empty string for empty input', () => {
++    expect(safeDecodeURIComponent('')).toBe('');
++  });
++});
++
++// ── backwards-compat: checkValidRev wrapper ───────────────────────────────
++
++describe('improvements -- backwards-compat re-export via checkValidRev.ts', () => {
++  it('re-exported functions match canonical implementations', async () => {
++    // checkValidRev.ts is a `module.exports = …` CommonJS shim with no typed
++    // exports, so access it as `any` (the same approach used by the shim
++    // backwards-compatibility block further down this file).
++    const w = await import('../../../node/utils/checkValidRev') as any;
++    expect(w.checkValidRev(5)).toBe(5);
++    expect(w.isInt(3)).toBe(true);
++    expect(w.isInt(3.5)).toBe(false);
++    expect(() => w.checkValidRev(-1)).toThrow();
++  });
++});
++
++// ── sanitizers/safeDecodeURIComponent ────────────────────────────────────
++
++describe('improvements/sanitizers -- safeDecodeURIComponent', () => {
++  it('decodes a well-formed percent-encoded string', () => {
++    expect(safeDecodeURIComponent('hello%20world')).toBe('hello world');
++    expect(safeDecodeURIComponent('caf%C3%A9')).toBe('caf\u00e9');
++  });
++
++  it('returns the string unchanged when there are no percent-escapes', () => {
++    expect(safeDecodeURIComponent('plaintext')).toBe('plaintext');
++    expect(safeDecodeURIComponent('')).toBe('');
++  });
++
++  it('returns null for malformed percent sequences (URIError path)', () => {
++    expect(safeDecodeURIComponent('%ZZ')).toBeNull();
++    expect(safeDecodeURIComponent('%GG')).toBeNull();
++    expect(safeDecodeURIComponent('bad%2')).toBeNull();
++  });
++
++  it('returns null when called with a non-string value', () => {
++    expect(safeDecodeURIComponent(null)).toBeNull();
++    expect(safeDecodeURIComponent(undefined)).toBeNull();
++    expect(safeDecodeURIComponent(42)).toBeNull();
++    expect(safeDecodeURIComponent({})).toBeNull();
++  });
++});
++
++// ── barrel (index.ts) re-exports ──────────────────────────────────────────
++
++describe('improvements/index (barrel re-exports)', () => {
++  it('exports SYSTEM_AUTHOR_ID', () => {
++    expect(barrel.SYSTEM_AUTHOR_ID).toBe(SYSTEM_AUTHOR_ID);
++  });
++
++  it('exports HEX_COLOR_RE', () => {
++    expect(barrel.HEX_COLOR_RE).toBe(HEX_COLOR_RE);
++  });
++
++  it('exports isValidHexColor as a function', () => {
++    expect(typeof barrel.isValidHexColor).toBe('function');
++    expect(barrel.isValidHexColor('#FFF')).toBe(true);
++  });
++
++  it('exports isInt as a function', () => {
++    expect(typeof barrel.isInt).toBe('function');
++    expect(barrel.isInt(3)).toBe(true);
++  });
++
++  it('exports checkValidRev as a function', () => {
++    expect(typeof barrel.checkValidRev).toBe('function');
++    expect(barrel.checkValidRev(7)).toBe(7);
++  });
++
++  it('exports assertRevInRange as a function', () => {
++    expect(typeof barrel.assertRevInRange).toBe('function');
++    expect(() => barrel.assertRevInRange(5, 5)).not.toThrow();
++  });
++
++  it('exports safeDecodeURIComponent as a function', () => {
++    expect(typeof barrel.safeDecodeURIComponent).toBe('function');
++    expect(barrel.safeDecodeURIComponent('hi')).toBe('hi');
++  });
++});
++
++// ── backwards-compatibility shim (checkValidRev.ts) ─────────────────────
++
++describe('utils/checkValidRev shim -- backwards compatibility', () => {
++  it('loads without error and exports isInt and checkValidRev', async () => {
++    const mod = await import('../../../node/utils/checkValidRev');
++    const shimIsInt = (mod as any).isInt ?? (mod as any).default?.isInt;
++    const shimCheckValidRev = (mod as any).checkValidRev ?? (mod as any).default?.checkValidRev;
++    expect(typeof shimIsInt).toBe('function');
++    expect(typeof shimCheckValidRev).toBe('function');
++  });
++
++  it('shim isInt behaves identically to the canonical implementation', async () => {
++    const mod = await import('../../../node/utils/checkValidRev');
++    const fn = (mod as any).isInt ?? (mod as any).default?.isInt;
++    expect(fn(1)).toBe(true);
++    expect(fn(1.5)).toBe(false);
++    expect(fn(NaN)).toBe(false);
++  });
++
++  it('shim checkValidRev accepts valid values', async () => {
++    const mod = await import('../../../node/utils/checkValidRev');
++    const fn = (mod as any).checkValidRev ?? (mod as any).default?.checkValidRev;
++    expect(fn(5)).toBe(5);
++    expect(fn('10')).toBe(10);
++  });
++
++  it('shim checkValidRev throws on invalid values', async () => {
++    const mod = await import('../../../node/utils/checkValidRev');
++    const fn = (mod as any).checkValidRev ?? (mod as any).default?.checkValidRev;
++    expect(() => fn(-1)).toThrow();
++    expect(() => fn('abc')).toThrow();
++  });
++});
